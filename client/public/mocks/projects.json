@@ -1,0 +1,18 @@
+[
+  {
+    "id": 1,
+    "proj_name": "Kalinga Road Improvement",
+    "proj_municipality": "Tabuk City",
+    "sector": "Infrastructure",
+    "latitude": "17.4136",
+    "longitude": "121.4521"
+  },
+  {
+    "id": 2,
+    "proj_name": "Water System Expansion",
+    "proj_municipality": "Rizal",
+    "sector": "Water",
+    "latitude": "17.3952",
+    "longitude": "121.3054"
+  }
+]

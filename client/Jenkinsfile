@@ -1,0 +1,220 @@
+pipeline {
+    agent {
+        kubernetes {
+            yaml """
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    some-label: build-agent
+spec:
+  serviceAccountName: jenkins
+  containers:
+  - name: jnlp
+    image: 'jenkins/inbound-agent:latest'
+    resources:
+      limits:
+        memory: "512Mi"
+        cpu: "512m"
+      requests:
+        memory: "512Mi"
+        cpu: "512m"
+    volumeMounts:
+    - name: workspace-volume
+      mountPath: /home/jenkins/agent
+  - name: docker
+    image: 'docker:dind'
+    securityContext:
+      privileged: true
+    resources: 
+      limits:
+        memory: "2Gi"
+        cpu: "1000m"
+      requests:
+        memory: "1Gi"
+        cpu: "500m"
+    volumeMounts:
+    - name: dind-storage
+      mountPath: /var/lib/docker
+    - name: workspace-volume
+      mountPath: /home/jenkins/agent
+    - name: docker-config 
+      mountPath: /etc/docker 
+      readOnly: true
+  - name: kubectl
+    image: 'alpine/k8s:1.28.0'
+    command: ["sleep"]
+    args: ["99d"]
+    resources:
+      limits:
+        memory: "256Mi"
+        cpu: "200m"
+      requests:
+        memory: "128Mi"
+        cpu: "100m"
+    volumeMounts:
+    - name: workspace-volume
+      mountPath: /home/jenkins/agent
+  volumes:
+  - name: dind-storage
+    emptyDir: {}
+  - name: workspace-volume
+    emptyDir: {}
+  - name: docker-config 
+    configMap:
+      name: docker-daemon-config 
+"""
+        }
+    }
+    environment {
+        REGISTRY = "192.168.101.183:32611"
+        DOCKER_REPO = "docker-hosted"
+        IMAGE_NAME = "visualization-frontend"
+        VERSION = "v${env.BUILD_NUMBER}"
+        FULL_IMAGE_NAME = "${REGISTRY}/${DOCKER_REPO}/${IMAGE_NAME}:${VERSION}"
+        
+        // Frontend configuration
+        REACT_APP_BASE_API_URL = "http://visualization-backend/api" // Update this to your actual API endpoint
+        
+        // Email configuration
+        EMAIL_RECIPIENTS = "jhonreyartuz.dost@gmail.com"
+    }
+    stages {
+        stage('Checkout') {
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'gitea-cred', usernameVariable: 'GIT_USERNAME', passwordVariable: 'GIT_PASSWORD')]) {
+                    git(
+                        branch: 'develop',
+                        url: 'https://devhub.dost.gov.ph/jamesjudebautistadost/DX_Visualization_Frontend.git', // Update this to your actual repo URL
+                        credentialsId: 'gitea-cred'
+                    )
+                }
+            }
+        }
+        stage('Build') {
+            tools {
+                nodejs 'Node-20.17.0'
+            }
+            steps {
+                dir('development/frontend') {
+                    sh 'ls'
+                    sh 'npm config set registry https://registry.npmmirror.com'
+                    sh 'npm install'
+                }
+            }
+        }
+        stage('Build Docker Image') {
+            steps {
+                container('docker') {
+                    dir('development/frontend') { 
+                        script {
+                            retry(3) {
+                                sh """
+                                    set -x
+                                    echo "Building Visualization Frontend Docker image..."
+                                    docker --version
+                                    docker info
+                                    docker build --build-arg REACT_APP_BASE_API_URL=${REACT_APP_BASE_API_URL} -t ${FULL_IMAGE_NAME} . || (echo "Docker build failed" && exit 1)
+                                    docker images | grep ${IMAGE_NAME}
+                                """
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stage('Push to Nexus') {
+            steps {
+                container('docker') {
+                    withCredentials([usernamePassword(credentialsId: 'nexus-creds', usernameVariable: 'NEXUS_USER', passwordVariable: 'NEXUS_PASS')]) {
+                        script {
+                            retry(3) {
+                                sh "echo \$NEXUS_PASS | docker login http://${REGISTRY} -u \$NEXUS_USER --password-stdin"
+                            }
+                            sh "docker push ${FULL_IMAGE_NAME}"
+                            
+                            // Also tag and push as latest for your deployment
+                            sh "docker tag ${FULL_IMAGE_NAME} ${REGISTRY}/${DOCKER_REPO}/${IMAGE_NAME}:latest"
+                            sh "docker push ${REGISTRY}/${DOCKER_REPO}/${IMAGE_NAME}:latest"
+                        }
+                    }
+                }
+            }
+        }
+        stage('Deploy to Kubernetes') {
+            steps {
+                script {
+                    container('kubectl') {
+                        sh """
+                        kubectl apply -f development/frontend/k8s/visualization-frontend-deployment.yaml -n cicd
+                        kubectl set image deployment/visualization-frontend visualization-frontend=${FULL_IMAGE_NAME} -n cicd --record
+                        kubectl rollout status deployment/visualization-frontend -n cicd --timeout=300s
+                        """
+                    }
+                }
+            }
+        }
+    }
+    post {
+        always {
+            script {
+                // Only run cleanup if we're in a pod context
+                if (env.NODE_NAME?.startsWith('visualization-frontend-pipeline')) {
+                    container('docker') {
+                        sh "docker rmi ${FULL_IMAGE_NAME} || true"
+                    }
+                }
+            }
+        }
+        failure {
+            echo "Visualization Frontend pipeline failed. Please check the logs above."
+            mail(
+                to: "${EMAIL_RECIPIENTS}",
+                subject: "❌ Visualization Frontend Build Failed: ${env.JOB_NAME} - Build #${env.BUILD_NUMBER}",
+                body: """Visualization Frontend Build Failed!
+                
+Job: ${env.JOB_NAME}
+Build Number: ${env.BUILD_NUMBER}
+Build URL: ${env.BUILD_URL}
+Image: ${FULL_IMAGE_NAME}
+Please check the console output for more details:
+${env.BUILD_URL}console
+"""
+            )
+        }
+        success {
+            echo "Visualization Frontend pipeline completed successfully!"
+            mail(
+                to: "${EMAIL_RECIPIENTS}",
+                subject: "✅ Visualization Frontend Build Successful: ${env.JOB_NAME} - Build #${env.BUILD_NUMBER}",
+                body: """Visualization Frontend Build Successful!
+                
+Job: ${env.JOB_NAME}
+Build Number: ${env.BUILD_NUMBER}
+Build URL: ${env.BUILD_URL}
+Image: ${FULL_IMAGE_NAME}
+The Visualization Frontend application has been successfully deployed to the Kubernetes cluster.
+Deployed to namespace: cicd
+Service: visualization-frontend
+NodePort: 30091
+"""
+            )
+        }
+        unstable {
+            echo "Visualization Frontend pipeline is unstable."
+            mail(
+                to: "${EMAIL_RECIPIENTS}",
+                subject: "⚠️ Visualization Frontend Build Unstable: ${env.JOB_NAME} - Build #${env.BUILD_NUMBER}",
+                body: """Visualization Frontend Build Unstable!
+                
+Job: ${env.JOB_NAME}
+Build Number: ${env.BUILD_NUMBER}
+Build URL: ${env.BUILD_URL}
+Image: ${FULL_IMAGE_NAME}
+The build completed but is marked as unstable.
+Console Output: ${env.BUILD_URL}console
+"""
+            )
+        }
+    }
+}

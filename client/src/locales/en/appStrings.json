@@ -1,0 +1,12 @@
+{
+  "auth": {
+    "app": {
+      "bg_image": "src/assets/login-bg.png",
+      "logo": "src/assets/Vector.png",
+     "logo_sidebar": "assets/dost-logo.png"
+
+    }
+ 
+  }
+
+}
